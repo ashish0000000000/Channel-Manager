@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 import asyncpg
 import re
@@ -6,7 +7,7 @@ import difflib
 import unicodedata
 from urllib.parse import urlparse
 from telegram import Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
 from telegram.request import HTTPXRequest
 
@@ -62,6 +63,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+# httpx logs every request with the full URL, and that URL contains the secret bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # ================= TEXT NORMALIZATION (anti-homoglyph) =================
@@ -132,6 +135,8 @@ _HOMOGLYPH_TABLE = str.maketrans({
     # ── Lookalike digits ──────────────────────
     '０': '0', '１': '1', '２': '2', '３': '3', '４': '4',
     '５': '5', '６': '6', '７': '7', '８': '8', '９': '9',
+    # ── Small capitals ────────────────────────
+    **dict(zip('ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ', 'abcdefghijklmnoprstuvwyz')),
 })
 
 
@@ -160,8 +165,12 @@ BLACKLIST = [
     "casino", "stakeid", "stake", "bharosa", "punters",
     "download", "bonus", "bet",
     "exclusive", "registed",
-    "khelo", "betting", "guaranteed", "guranteed", "apk", "aviator", "khiladi", "book", "withdrawal", "safe", "join", "khelo", "safety", "Gurantee"
+    "khelo", "betting", "guaranteed", "guranteed", "apk", "aviator", "khiladi", "book", "withdrawal", "safe", "join", "khelo", "safety", "Gurantee",
+    "playbaazi",
 ]
+
+# More words can be added in Coolify without touching the code: EXTRA_BLACKLIST=word1,word2
+BLACKLIST += [w.strip() for w in os.environ.get("EXTRA_BLACKLIST", "").split(",") if w.strip()]
 
 # After normalize_text() the input is already lowercase, so IGNORECASE is
 # a safety net only (costs nothing but avoids surprises).
@@ -169,6 +178,10 @@ BLACKLIST_REGEX = re.compile(
     r'\b(?:' + '|'.join(re.escape(w) for w in BLACKLIST) + r')\b',
     re.IGNORECASE
 )
+
+# Brand names are found in every spelling and also inside longer words and links:
+# PlayBaazi, playbazi, Play Baazi, play-baazi, playbaazi247, www.playbaazi.com
+BRAND_REGEX = re.compile(r'play[\W_]{0,3}ba+z+i')
 
 # ================= DATABASE =================
 
@@ -208,7 +221,9 @@ async def init_postgres(application: Application):
                 poster_msg_id BIGINT,
                 poster_text   TEXT,
                 below_status  TEXT DEFAULT 'open',
-                below_text    TEXT
+                below_text    TEXT,
+                poster_group  TEXT,
+                below_group   TEXT
             );
         """)
 
@@ -223,12 +238,27 @@ async def init_postgres(application: Application):
             );
         """)
 
+        # Deletions that did not work yet (Telegram busy, or the bot has no right).
+        # They are repeated until they work, so no old poster is forgotten.
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS pending_deletes (
+                channel_id BIGINT NOT NULL,
+                msg_id     BIGINT NOT NULL,
+                what       TEXT,
+                tries      INTEGER NOT NULL DEFAULT 0,
+                next_try   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (channel_id, msg_id)
+            );
+        """)
+
         # --- Migrations ---
         for col, definition in [
             ("poster_msg_id", "BIGINT"),
             ("poster_text",   "TEXT"),
             ("below_status",  "TEXT DEFAULT 'open'"),
             ("below_text",    "TEXT"),
+            ("poster_group",  "TEXT"),
+            ("below_group",   "TEXT"),
         ]:
             exists = await conn.fetchval("""
                 SELECT COUNT(*) FROM information_schema.columns
@@ -277,6 +307,8 @@ async def init_postgres(application: Application):
         await conn.execute("DROP TABLE IF EXISTS channel_state;")
 
     logger.info("PostgreSQL connected and tables ready.")
+    application.bot_data["retry_task"] = asyncio.create_task(retry_pending_deletes(application.bot))
+    application.bot_data["rights_task"] = asyncio.create_task(check_rights(application.bot))
 
 # ================= HELPERS =================
 
@@ -318,6 +350,23 @@ _URL_IN_TEXT_RE = re.compile(
 )
 
 
+def hidden_urls(message) -> list:
+    """Links that are not visible in the text: linked words and buttons."""
+    urls = [e.url for e in (*(message.entities or ()), *(message.caption_entities or ())) if e.type == "text_link" and e.url]
+    if message.reply_markup and hasattr(message.reply_markup, "inline_keyboard"):
+        urls += [b.url for row in message.reply_markup.inline_keyboard for b in row if b.url]
+    return urls
+
+
+def has_brand(text: str) -> bool:
+    return bool(text) and bool(BRAND_REGEX.search(normalize_text(text)))
+
+
+def has_promo_words(message) -> bool:
+    """Blacklisted word in the text, or a blacklisted brand in a hidden link or button."""
+    return has_blacklisted_words(message.text or message.caption or "") or any(has_brand(u) for u in hidden_urls(message))
+
+
 def contains_external_link(message) -> bool:
     """True if the message contains at least one external (non-Telegram) URL.
 
@@ -335,6 +384,8 @@ def contains_external_link(message) -> bool:
                 if _is_external_url(ent.url or ""):
                     return True
     # Fallback: obfuscated / plain-text URLs (safe-mode homoglyph evasion)
+    if any(has_brand(u) for u in hidden_urls(message)):      # e.g. a PlayBaazi button
+        return True
     normalized = normalize_text(text)
     for m in _URL_IN_TEXT_RE.finditer(normalized):
         if _is_external_url(m.group(0)):
@@ -353,7 +404,7 @@ def has_blacklisted_words(text: str) -> bool:
     if not text:
         return False
     normalized = normalize_text(text)
-    matched = bool(BLACKLIST_REGEX.search(normalized))
+    matched = bool(BLACKLIST_REGEX.search(normalized) or BRAND_REGEX.search(normalized))
     if matched:
         logger.debug("Blacklist match in normalized text (raw=%r, norm=%r)", text[:80], normalized[:80])
     return matched
@@ -361,7 +412,7 @@ def has_blacklisted_words(text: str) -> bool:
 
 def is_poster(message) -> bool:
     """
-    A poster = photo or video message that has ALL of:
+    A poster = photo, video or GIF message that has ALL of:
       1. A non-empty caption
       2. At least ONE blacklisted word in the caption (homoglyph-normalized)
       3. At least ONE external (non-Telegram) link in the caption
@@ -370,13 +421,21 @@ def is_poster(message) -> bool:
     words, or promo words but no external link, is NOT a poster and is
     never touched. A TEXT-ONLY message can never be a poster.
     """
-    if not (message.photo or message.video):
-        return False
-    if not message.caption:                          # must have a caption
-        return False
-    if not has_blacklisted_words(message.caption):   # must have promo words
-        return False
-    return contains_external_link(message)           # must have external link
+    return not poster_missing(message)
+
+
+def poster_missing(message) -> list:
+    """What this message lacks to be a poster ([] = it is one). Also used to explain skips in the log."""
+    if not (message.photo or message.video or message.animation):
+        return ["photo or video"]
+    if not message.caption:
+        return ["caption"]
+    missing = []
+    if not has_promo_words(message):
+        missing.append("blacklist word")
+    if not contains_external_link(message):
+        missing.append("external link")
+    return missing
 
 
 def _is_apk(document) -> bool:
@@ -403,9 +462,8 @@ def get_delete_reason(message):
     A message matching NONE of these is from a normal admin, not the
     promoter — it is never stored and never deleted.
     """
-    text = message.text or message.caption or ""
     reasons = []
-    if has_blacklisted_words(text):
+    if has_promo_words(message):
         reasons.append("blacklist word(s)")
     if contains_external_link(message):
         reasons.append("external link")
@@ -474,7 +532,7 @@ def is_likely_safe_mode_resent(message, stored_poster_text: str = "") -> bool:
     Requiring blacklist + similarity means an innocent Russian/Ukrainian
     channel photo can NEVER trigger this path — Cyrillic alone is not enough.
     """
-    if not (message.photo or message.video):
+    if not (message.photo or message.video or message.animation):
         return False
     if contains_external_link(message):
         return False   # still has a recoverable URL -- handled by the poster path
@@ -511,18 +569,90 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
-async def _delete_msg(bot, channel_id, msg_id, what, reason=""):
-    """Delete one message; downgrade 'already gone' to a warning."""
+RETRY_MINUTES = [1, 5, 15, 60]        # after that once per hour
+MAX_TRIES = 72                        # about three days
+
+
+async def _try_delete(bot, channel_id, msg_id, what, reason="") -> bool:
+    """True when the message is gone (deleted now or before). False: has to be tried again."""
+    for attempt in range(3):
+        try:
+            await bot.delete_message(chat_id=channel_id, message_id=msg_id)
+            logger.info(
+                "Deleted %s (channel=%s, msg=%s%s)",
+                what, channel_id, msg_id, f", reason={reason}" if reason else ""
+            )
+            return True
+        except RetryAfter as e:
+            wait = e.retry_after if isinstance(e.retry_after, (int, float)) else e.retry_after.total_seconds()
+            if wait > 5:
+                logger.warning("Telegram is busy, deleting %s later (channel=%s, msg=%s)", what, channel_id, msg_id)
+                return False
+            await asyncio.sleep(wait + 0.5)
+        except BadRequest as e:           # (is a NetworkError too, so it has to come first)
+            if "not found" in str(e).lower() and "message" in str(e).lower():
+                logger.info("%s was already gone (channel=%s, msg=%s)", what, channel_id, msg_id)
+                return True
+            logger.error("NO RIGHT to delete %s (channel=%s, msg=%s): %s. Give the bot 'Delete messages' in this "
+                         "channel, then I delete it by myself.", what, channel_id, msg_id, e)
+            return False
+        except Forbidden as e:
+            logger.error("Bot is not admin in channel %s any more: %s", channel_id, e)
+            return False
+        except NetworkError as e:
+            logger.warning("Connection problem while deleting %s (msg=%s): %s", what, msg_id, e)
+            await asyncio.sleep(1 + attempt)
+    return False
+
+
+async def _delete_msg(bot, conn, channel_id, msg_id, what, reason=""):
+    """Delete one message. If it doesn't work now, remember it and try again later."""
+    if not await _try_delete(bot, channel_id, msg_id, what, reason):
+        await conn.execute("""
+            INSERT INTO pending_deletes(channel_id, msg_id, what, next_try)
+            VALUES($1, $2, $3, NOW() + INTERVAL '1 minute') ON CONFLICT DO NOTHING
+        """, channel_id, msg_id, what)
+
+
+async def retry_pending_deletes(bot):
+    """Every 30 seconds: repeat deletions that did not work before."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            rows = await db_pool.fetch(
+                "SELECT * FROM pending_deletes WHERE next_try <= NOW() ORDER BY next_try LIMIT 50")
+            for row in rows:
+                key = (row["channel_id"], row["msg_id"])
+                if await _try_delete(bot, *key, row["what"]) or row["tries"] + 1 >= MAX_TRIES:
+                    await db_pool.execute("DELETE FROM pending_deletes WHERE channel_id=$1 AND msg_id=$2", *key)
+                else:
+                    minutes = RETRY_MINUTES[min(row["tries"], len(RETRY_MINUTES) - 1)]
+                    await db_pool.execute(
+                        "UPDATE pending_deletes SET tries=tries+1, next_try=NOW() + make_interval(mins => $3) "
+                        "WHERE channel_id=$1 AND msg_id=$2", *key, minutes)
+                await asyncio.sleep(0.2)
+        except Exception as exc:
+            logger.error("Retrying deletions: %s", exc)
+
+
+async def check_rights(bot):
+    """At start: say clearly in the log in which channels the bot can't delete."""
     try:
-        await bot.delete_message(chat_id=channel_id, message_id=msg_id)
-        logger.info(
-            "Deleted %s (channel=%s, msg=%s%s)",
-            what, channel_id, msg_id, f", reason={reason}" if reason else ""
-        )
-    except BadRequest as e:
-        logger.warning("%s already gone (msg=%s): %s", what, msg_id, e)
-    except Exception as e:
-        logger.error("Could not delete %s (msg=%s): %s", what, msg_id, e)
+        channels = await db_pool.fetch("SELECT channel_id FROM tracked_msgs WHERE poster_msg_id IS NOT NULL")
+        good = 0
+        for row in channels:
+            try:
+                me = await bot.get_chat_member(row["channel_id"], bot.id)
+                if me.status == "administrator" and me.can_delete_messages:
+                    good += 1
+                else:
+                    logger.warning("NO RIGHT 'Delete messages' in channel %s", row["channel_id"])
+            except Exception as exc:
+                logger.warning("Can't open channel %s: %s", row["channel_id"], exc)
+            await asyncio.sleep(0.2)
+        logger.info("Rights check: can delete in %d of %d tracked channel(s)", good, len(channels))
+    except Exception as exc:
+        logger.error("Rights check failed: %s", exc)
 
 
 async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -548,7 +678,7 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
             # --- Delete the old poster ---
             if row and row["poster_msg_id"]:
                 await _delete_msg(
-                    context.bot, channel_id, row["poster_msg_id"], "old poster"
+                    context.bot, conn, channel_id, row["poster_msg_id"], "old poster"
                 )
 
             # --- Delete the recorded spam below the old poster (the first
@@ -559,7 +689,7 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
             )
             for b in below:
                 await _delete_msg(
-                    context.bot, channel_id, b["msg_id"],
+                    context.bot, conn, channel_id, b["msg_id"],
                     "msg below poster", b["reason"] or ""
                 )
             if below:
@@ -570,20 +700,28 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
             # --- Track the new poster; below-slot re-opens ---
             new_poster_text = (message.caption or message.text or "")[:500]
             await conn.execute("""
-                INSERT INTO tracked_msgs(channel_id, poster_msg_id, poster_text, below_status, below_text)
-                VALUES($1, $2, $3, 'open', NULL)
+                INSERT INTO tracked_msgs(channel_id, poster_msg_id, poster_text, below_status, below_text,
+                                         poster_group, below_group)
+                VALUES($1, $2, $3, 'open', NULL, $4, NULL)
                 ON CONFLICT(channel_id) DO UPDATE SET
                     poster_msg_id = EXCLUDED.poster_msg_id,
                     poster_text   = EXCLUDED.poster_text,
                     below_status  = 'open',
-                    below_text    = NULL
-            """, channel_id, msg_id, new_poster_text)
+                    below_text    = NULL,
+                    poster_group  = EXCLUDED.poster_group,
+                    below_group   = NULL
+            """, channel_id, msg_id, new_poster_text, message.media_group_id)
 
             logger.info("New poster tracked (channel=%s, msg=%s)", channel_id, msg_id)
 
         else:
+            missing = poster_missing(message)
+            if len(missing) == 1 and missing[0] in ("blacklist word", "external link"):
+                logger.info("Not a poster, %s is missing (channel=%s, msg=%s, text=%r)",
+                            missing[0], channel_id, msg_id, normalize_text(message.caption or "")[:60])
+
             row = await conn.fetchrow(
-                "SELECT poster_msg_id, poster_text, below_status, below_text "
+                "SELECT poster_msg_id, poster_text, below_status, below_text, poster_group, below_group "
                 "FROM tracked_msgs WHERE channel_id=$1",
                 channel_id
             )
@@ -592,6 +730,18 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
 
             stored_poster_text = row["poster_text"] or ""
             below_status       = row["below_status"] or "open"
+
+            # ── Other photos of an album ─────────────────────────────────────
+            # Only one photo of an album carries the caption. The others belong to the same post:
+            # they are deleted with it and don't count as "the message below the poster".
+            group = message.media_group_id
+            if group and group in (row["poster_group"], row["below_group"]):
+                await conn.execute("""
+                    INSERT INTO below_msgs(channel_id, msg_id, reason) VALUES($1, $2, 'same album')
+                    ON CONFLICT DO NOTHING
+                """, channel_id, msg_id)
+                logger.info("Album photo recorded with its post (channel=%s, msg=%s)", channel_id, msg_id)
+                return
 
             # ── Safe-mode re-sent poster detection ───────────────────────────
             # The safe-mode bot deletes the original poster and re-sends it
@@ -606,15 +756,15 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
                 # Delete the original poster — the safe-mode bot usually
                 # already did; if not, clean it up ourselves.
                 await _delete_msg(
-                    context.bot, channel_id, old_poster_id,
+                    context.bot, conn, channel_id, old_poster_id,
                     "original poster (safe-mode resend)"
                 )
 
                 await conn.execute("""
                     UPDATE tracked_msgs
-                    SET poster_msg_id=$2, poster_text=$3
+                    SET poster_msg_id=$2, poster_text=$3, poster_group=$4
                     WHERE channel_id=$1
-                """, channel_id, msg_id, (message.caption or "")[:500])
+                """, channel_id, msg_id, (message.caption or "")[:500], group)
                 logger.info(
                     "Safe-mode re-sent poster detected — tracker updated "
                     "(channel=%s, old_id=%s, new_id=%s)",
@@ -641,9 +791,9 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
                         ON CONFLICT DO NOTHING
                     """, channel_id, msg_id, reason)
                     await conn.execute("""
-                        UPDATE tracked_msgs SET below_status='spam', below_text=$2
+                        UPDATE tracked_msgs SET below_status='spam', below_text=$2, below_group=$3
                         WHERE channel_id=$1
-                    """, channel_id, norm)
+                    """, channel_id, norm, group)
                     logger.info(
                         "Below-msg is promoter spam — recorded for deletion "
                         "(channel=%s, msg=%s, reason=%s, text_preview=%r)",
@@ -683,6 +833,10 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
 
 # ================= ENTRY POINT =================
 
+async def on_error(update, context):
+    logger.warning("Telegram connection: %s (it reconnects by itself)", context.error)
+
+
 def main():
     builder = Application.builder().token(BOT_TOKEN).post_init(init_postgres)
     logger.info("Proxy status: %s", _proxy_status)
@@ -696,9 +850,11 @@ def main():
     application.add_handler(
         MessageHandler(filters.ChatType.CHANNEL, handle_channel_post)
     )
-    logger.info("Bot started successfully.")
+    application.add_error_handler(on_error)
+    logger.info("Bot started successfully. Blacklist: %d words + PlayBaazi in all spellings", len(BLACKLIST))
     application.run_polling(
-        allowed_updates=Update.ALL_TYPES,
+        # Only new channel posts are needed; reactions, joins etc. are not even sent to the bot.
+        allowed_updates=["channel_post"],
         # Never throw away updates that arrived while the bot was restarting.
         drop_pending_updates=False,
         # Reconnect quickly if the long-poll connection drops.
