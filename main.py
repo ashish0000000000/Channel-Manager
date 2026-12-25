@@ -4,11 +4,13 @@ import logging
 import asyncpg
 import re
 import difflib
+import html
 import unicodedata
 from urllib.parse import urlparse
 from telegram import Update
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
-from telegram.ext import Application, MessageHandler, filters, ContextTypes
+from telegram.constants import ParseMode
+from telegram.ext import Application, ChatMemberHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
 # ================= CONFIG =================
@@ -20,6 +22,9 @@ if not BOT_TOKEN:
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if not DATABASE_URL:
     raise ValueError("DATABASE_URL is missing.")
+
+# This Telegram user is told when the bot is no longer admin in a channel.
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "895822435"))
 
 # ── Proxy config (optional) ──────────────────────────────────────────────────
 _proxy_host   = os.environ.get("PROXY_HOST")
@@ -251,6 +256,17 @@ async def init_postgres(application: Application):
             );
         """)
 
+        # Every channel the bot has worked in, with its name. (Telegram doesn't give the name any more
+        # once the bot has been removed.) warned: the admin knows that the delete right is missing.
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS known_channels (
+                channel_id BIGINT PRIMARY KEY,
+                title      TEXT,
+                warned     BOOLEAN NOT NULL DEFAULT FALSE
+            );
+        """)
+        await conn.execute("INSERT INTO known_channels(channel_id) SELECT channel_id FROM tracked_msgs ON CONFLICT DO NOTHING")
+
         # --- Migrations ---
         for col, definition in [
             ("poster_msg_id", "BIGINT"),
@@ -308,7 +324,7 @@ async def init_postgres(application: Application):
 
     logger.info("PostgreSQL connected and tables ready.")
     application.bot_data["retry_task"] = asyncio.create_task(retry_pending_deletes(application.bot))
-    application.bot_data["rights_task"] = asyncio.create_task(check_rights(application.bot))
+    application.bot_data["check_task"] = asyncio.create_task(check_loop(application.bot))
 
 # ================= HELPERS =================
 
@@ -635,24 +651,152 @@ async def retry_pending_deletes(bot):
             logger.error("Retrying deletions: %s", exc)
 
 
-async def check_rights(bot):
-    """At start: say clearly in the log in which channels the bot can't delete."""
+# ================= IS THE BOT STILL ADMIN EVERYWHERE? =================
+
+CHECK_EVERY = 6 * 3600
+_check_lock = asyncio.Lock()
+_titles = {}          # channel id -> name already saved
+_checks = set()       # keeps running background checks alive
+
+
+async def remember_channel(chat):
+    """Save the channel's name (only when it is new or has changed)."""
+    if chat.title and _titles.get(chat.id) != chat.title:
+        await db_pool.execute("""
+            INSERT INTO known_channels(channel_id, title) VALUES($1, $2)
+            ON CONFLICT(channel_id) DO UPDATE SET title = EXCLUDED.title
+        """, chat.id, chat.title)
+        _titles[chat.id] = chat.title
+
+
+async def channel_state(bot, channel_id) -> str:
+    """'ok', 'no_right' (admin, but may not delete), 'lost' (not admin) or 'unknown' (Telegram didn't answer)."""
     try:
-        channels = await db_pool.fetch("SELECT channel_id FROM tracked_msgs WHERE poster_msg_id IS NOT NULL")
-        good = 0
-        for row in channels:
+        me = await bot.get_chat_member(channel_id, bot.id)
+        if me.status != "administrator":
+            return "lost"
+        return "ok" if me.can_delete_messages else "no_right"
+    except Forbidden:
+        return "lost"
+    except BadRequest as e:
+        text = str(e).lower()
+        return "lost" if "chat not found" in text or "inaccessible" in text or "user not found" in text else "unknown"
+    except Exception as e:
+        logger.info("Can't check channel %s now: %s", channel_id, e)
+        return "unknown"
+
+
+async def check_channels(bot, asked: bool = False, pause: float = 20):
+    """
+    Check all channels live. Tell the admin about those where the bot is not admin, then remove them.
+    Every lost channel is checked a second time just before the message is sent, so a channel where the bot
+    is admin (again) is never reported. Nothing is removed unless the message has arrived.
+    """
+    async with _check_lock:
+        rows = await db_pool.fetch("SELECT * FROM known_channels ORDER BY title NULLS LAST, channel_id")
+        names = {row["channel_id"]: row["title"] for row in rows}
+        warned = {row["channel_id"] for row in rows if row["warned"]}
+        state = {}
+        for cid in names:
+            state[cid] = await channel_state(bot, cid)
+            if state[cid] == "ok" and not names[cid]:
+                try:
+                    await remember_channel(await bot.get_chat(cid))
+                except Exception:
+                    pass
+            await asyncio.sleep(0.1)
+
+        if any(x == "lost" for x in state.values()):
+            await asyncio.sleep(pause)
+            for cid in [c for c, x in state.items() if x == "lost"]:
+                state[cid] = await channel_state(bot, cid)
+                await asyncio.sleep(0.1)
+
+        lost = [c for c, x in state.items() if x == "lost"]
+        no_right = [c for c, x in state.items() if x == "no_right"]
+        good = sum(x == "ok" for x in state.values())
+        logger.info("Channel check: admin in %d of %d, not admin in %d, no delete right in %d",
+                    good, len(state), len(lost), len(no_right))
+        await db_pool.execute("UPDATE known_channels SET warned=FALSE WHERE warned AND channel_id=ANY($1::bigint[])",
+                              [c for c, x in state.items() if x == "ok"])
+
+        def lines(ids):
+            return [f"• <b>{html.escape(names[c] or 'Name unknown')}</b>\n   <code>{c}</code>" for c in ids]
+
+        new_no_right = [c for c in no_right if asked or c not in warned]
+        if lost and await tell_admin(bot, f"⚠️ <b>I am not admin in {len(lost)} channel(s) any more</b>\n"
+                                          "I removed them from my list:", lines(lost),
+                                     "To use one again, add me as admin with <b>Delete messages</b>. I notice it by myself."):
+            for table in ("tracked_msgs", "below_msgs", "pending_deletes", "known_channels"):
+                await db_pool.execute(f"DELETE FROM {table} WHERE channel_id=ANY($1::bigint[])", lost)
+            for c in lost:
+                _titles.pop(c, None)
+            logger.info("Told the admin about %d lost channel(s) and removed them", len(lost))
+        if new_no_right and await tell_admin(bot, f"🔒 <b>I may not delete posts in {len(new_no_right)} channel(s)</b>\n"
+                                                  "I am admin there, but <b>Delete messages</b> is off:", lines(new_no_right),
+                                             "Please switch it on in the channel's admin settings."):
+            await db_pool.execute("UPDATE known_channels SET warned=TRUE WHERE channel_id=ANY($1::bigint[])", new_no_right)
+        if asked and not lost and not no_right:
+            await tell_admin(bot, f"✅ <b>Everything is fine.</b> I am admin and can delete posts in all {good} channel(s).", [], "")
+
+
+async def tell_admin(bot, head: str, lines: list, foot: str) -> bool:
+    """Send a list, split into several messages if it is long. True if all of it arrived."""
+    parts = [lines[i:i + 25] for i in range(0, len(lines), 25)] or [[]]
+    for i, part in enumerate(parts):
+        text = "\n\n".join(x for x in (head if i == 0 else "", "\n".join(part), foot if i == len(parts) - 1 else "") if x)
+        for attempt in range(3):
             try:
-                me = await bot.get_chat_member(row["channel_id"], bot.id)
-                if me.status == "administrator" and me.can_delete_messages:
-                    good += 1
-                else:
-                    logger.warning("NO RIGHT 'Delete messages' in channel %s", row["channel_id"])
-            except Exception as exc:
-                logger.warning("Can't open channel %s: %s", row["channel_id"], exc)
-            await asyncio.sleep(0.2)
-        logger.info("Rights check: can delete in %d of %d tracked channel(s)", good, len(channels))
-    except Exception as exc:
-        logger.error("Rights check failed: %s", exc)
+                await bot.send_message(ADMIN_ID, text, parse_mode=ParseMode.HTML)
+                break
+            except RetryAfter as e:
+                wait = e.retry_after if isinstance(e.retry_after, (int, float)) else e.retry_after.total_seconds()
+                await asyncio.sleep(min(wait, 60) + 1)
+            except (Forbidden, BadRequest) as e:
+                logger.warning("ADMIN %s CAN'T BE REACHED (%s). Open @%s in Telegram with that account and press Start.",
+                               ADMIN_ID, e, bot.username)
+                return False
+            except NetworkError:
+                await asyncio.sleep(3)
+        else:
+            return False
+    return True
+
+
+async def check_loop(bot):
+    await asyncio.sleep(15)
+    while True:
+        try:
+            await check_channels(bot)
+        except Exception as exc:
+            logger.error("Channel check failed: %s", exc)
+        await asyncio.sleep(CHECK_EVERY)
+
+
+async def handle_my_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The bot was added to a channel, removed, or its rights were changed."""
+    change = update.my_chat_member
+    if change.chat.type != "channel":
+        return
+    await remember_channel(change.chat)
+    logger.info("My status in %r (%s): %s", change.chat.title, change.chat.id, change.new_chat_member.status)
+    member = change.new_chat_member
+    if member.status == "administrator" and member.can_delete_messages:
+        return
+
+    async def later():             # maybe the admin is just adding the bot again
+        await asyncio.sleep(120)
+        await check_channels(context.bot)
+    task = asyncio.create_task(later())
+    _checks.add(task)
+    task.add_done_callback(_checks.discard)
+
+
+async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🔎 Checking all channels, one moment...")
+    task = asyncio.create_task(check_channels(context.bot, asked=True))
+    _checks.add(task)
+    task.add_done_callback(_checks.discard)
 
 
 async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -662,6 +806,8 @@ async def _handle_channel_post_inner(update: Update, context: ContextTypes.DEFAU
 
     channel_id = message.chat_id
     msg_id     = message.message_id
+    if db_pool:
+        await remember_channel(message.chat)
 
     if not db_pool:
         logger.error("Database pool not initialized.")
@@ -850,11 +996,13 @@ def main():
     application.add_handler(
         MessageHandler(filters.ChatType.CHANNEL, handle_channel_post)
     )
+    application.add_handler(ChatMemberHandler(handle_my_status, ChatMemberHandler.MY_CHAT_MEMBER))
+    application.add_handler(CommandHandler("start", handle_start, filters.User(ADMIN_ID) & filters.ChatType.PRIVATE))
     application.add_error_handler(on_error)
     logger.info("Bot started successfully. Blacklist: %d words + PlayBaazi in all spellings", len(BLACKLIST))
     application.run_polling(
-        # Only new channel posts are needed; reactions, joins etc. are not even sent to the bot.
-        allowed_updates=["channel_post"],
+        # Only what is needed: channel posts, changes of the bot's own rights, and /start from the admin.
+        allowed_updates=["channel_post", "my_chat_member", "message"],
         # Never throw away updates that arrived while the bot was restarting.
         drop_pending_updates=False,
         # Reconnect quickly if the long-poll connection drops.
